@@ -1,0 +1,233 @@
+# Publishes th-tool on npm for each release of krm-demo/th-tool-native: five packages with the native binary
+# (@krm-demo/th-tool-<target>) and the main package th-tool, the JavaScript package of krm-demo/core-utils
+# (th-tool-node/ of the same tag), which has the five as optional dependencies. Builds nothing: it repackages.
+# - started by krm-demo-release-bot right after a release of th-tool-native, and every 30 minutes as the safety net;
+# - by hand: Actions → publish → Run workflow, with a version.
+# The packages are published only after `npm install` and the tests of th-tool-node pass on the five systems;
+# afterwards install.yml installs th-tool from npm itself on the same five systems.
+# Trusted publishing (OIDC): no token anywhere. Each of the six packages trusts this repository, this file and the
+# environment `npm`. No registry-url in setup-node: its NODE_AUTH_TOKEN would stop the OIDC exchange.
+#
+# npm from the schedule or the bot only when the repository variable PUBLISH_NPM is "true", set after the first
+# publish by hand was checked; until then those runs stop early.
+# A pull request runs the same jobs for the latest release of th-tool-native, without the job publish.
+name: publish
+
+on:
+  pull_request:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "a release of krm-demo/th-tool-native, like 21.52.1 (empty: its latest, if not on npm yet)"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || 'publish' }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      core_ref: ${{ steps.check.outputs.core_ref }}
+      publish: ${{ steps.check.outputs.publish }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      WANTED: ${{ inputs.version }}
+      BY_HAND: ${{ github.event_name == 'workflow_dispatch' && !endsWith(github.actor, '[bot]') }}
+      DRY_RUN: ${{ github.event_name == 'pull_request' }}
+      PUBLISH_NPM: ${{ vars.PUBLISH_NPM }}
+    steps:
+      - name: A version of th-tool-native that is not on npm yet?
+        id: check
+        run: |
+          set -euo pipefail
+          has_node() { gh api "repos/krm-demo/core-utils/contents/th-tool-node/package.json?ref=$1" --silent 2>/dev/null; }
+          if [ "$DRY_RUN" = true ]; then
+            VERSION=$(gh release view --repo krm-demo/th-tool-native --json tagName --jq .tagName)
+            # before the first release of core-utils with th-tool-node: its main branch
+            REF=$VERSION; has_node "$REF" || REF=main
+            echo "- pull request: th-tool $VERSION (th-tool-node of core-utils $REF) is built and tested, not published" >> "$GITHUB_STEP_SUMMARY"
+            { echo "version=$VERSION"; echo "core_ref=$REF"; echo "publish=false"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$BY_HAND" != true ] && [ "$PUBLISH_NPM" != true ]; then
+            echo "- npm from the schedule or the bot is off (repository variable PUBLISH_NPM): nothing to do" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          VERSION=${WANTED:-$(gh release view --repo krm-demo/th-tool-native --json tagName --jq .tagName 2>/dev/null || true)}
+          if [ -z "$VERSION" ]; then
+            echo "- krm-demo/th-tool-native has no release yet" >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: '$VERSION'" >&2; exit 1; }
+          if curl -fsS -o /dev/null "https://registry.npmjs.org/th-tool/$VERSION"; then
+            echo "- th-tool $VERSION is on npm already" >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          # th-tool-node is in core-utils from its release after 21.51.2 on: older versions have nothing to publish
+          if ! has_node "$VERSION"; then
+            echo "- core-utils $VERSION has no th-tool-node/: nothing to publish" >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          echo "- th-tool $VERSION: building, testing and publishing to npm" >> "$GITHUB_STEP_SUMMARY"
+          { echo "version=$VERSION"; echo "core_ref=$VERSION"; echo "publish=true"; } >> "$GITHUB_OUTPUT"
+
+  packages:
+    needs: check
+    if: needs.check.outputs.version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: krm-demo/core-utils
+          ref: ${{ needs.check.outputs.core_ref }}
+          path: build/core-utils
+          sparse-checkout: th-tool-node
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: The archives of th-tool-native
+        run: gh release download "$VERSION" --repo krm-demo/th-tool-native --dir build/archives --pattern 'th-tool-*'
+      - name: The packages
+        run: |
+          set -euo pipefail
+          node scripts/build-packages.mjs "$VERSION" build/core-utils build/archives dist
+          ( cd dist && sha256sum *.tgz ) | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: dist/*.tgz
+      # the tests of th-tool-node at the same tag, for the test jobs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests
+          path: build/core-utils/th-tool-node/test
+
+  test:
+    needs: [check, packages]
+    name: test ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: linux-x64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64 }
+          - { runner: macos-latest, target: macos-arm64 }
+          - { runner: macos-15-intel, target: macos-x64 }
+          - { runner: windows-latest, target: windows-x64 }
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests
+          path: test
+      # the main package and the one of this system, as npm picks them from the registry (the other four do not fit)
+      - name: npm install th-tool, as users do
+        run: |
+          set -euo pipefail
+          mkdir project && cd project
+          echo '{ "private": true }' > package.json
+          npm install --no-audit --no-fund "../packages/th-tool-$VERSION.tgz" "../packages/krm-demo-th-tool-$TARGET-$VERSION.tgz"
+          npm ls --all
+      - name: The binary of the package of this system, found by th-tool
+        working-directory: project
+        run: |
+          set -euo pipefail
+          node - <<'JS'
+          const th = require("th-tool");
+          const path = require("node:path");
+          const binary = th.findBinary();
+          console.log("findBinary:", binary);
+          const expected = path.join("node_modules", "@krm-demo", `th-tool-${process.env.TARGET}`, "bin");
+          if (!path.dirname(binary).endsWith(expected)) throw new Error(`not the binary of the package: ${binary}`);
+          if (th.evaluateSync("1 + 2 * 3").text !== "7") throw new Error("1 + 2 * 3");
+          const first = th.runSync(["--version"]).stdout.split(/\r?\n/)[0];
+          console.log(first);
+          if (!first.startsWith(`th-tool ${process.env.VERSION} (native binary`)) throw new Error(first);
+          if (th.version !== process.env.VERSION) throw new Error(th.version);
+          JS
+          npx --no-install th-tool eval '2 * 21'
+          echo "TH_TOOL_BIN=$(node -p 'require("th-tool").findBinary()')" >> "$GITHUB_ENV"
+      - name: The tests of th-tool-node against the binary of the package
+        run: |
+          set -euo pipefail
+          export TH_TOOL_NODE_PREFIX="$PWD/project" TH_TOOL_VERSION="$VERSION"
+          node --test test/*.test.js
+
+  publish:
+    needs: [check, test]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/th-tool
+    permissions:
+      id-token: write   # trusted publishing
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+      # the five platform packages first, the main one last: it needs them. A package on npm already is skipped,
+      # so a run that failed halfway can run again
+      - name: npm publish
+        run: |
+          set -euo pipefail
+          v=$(npm --version); echo "npm $v"
+          IFS=. read -r major minor patch <<< "$v"
+          if (( major < 11 || (major == 11 && (minor < 5 || (minor == 5 && patch < 1))) )); then
+            echo "trusted publishing needs npm 11.5.1 or newer, not $v" >&2; exit 1
+          fi
+          for target in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 main; do
+            if [ "$target" = main ]; then name=th-tool; file="dist/th-tool-$VERSION.tgz"
+            else name="@krm-demo/th-tool-$target"; file="dist/krm-demo-th-tool-$target-$VERSION.tgz"; fi
+            if [ -n "$(npm view "$name@$VERSION" version 2>/dev/null || true)" ]; then
+              echo "$name@$VERSION is on npm already"; continue
+            fi
+            npm publish "$file" --access public
+          done
+      - name: Summary
+        run: |
+          {
+            echo "### th-tool $VERSION on npm"
+            echo
+            echo "\`npm install th-tool@$VERSION\` · \`npx th-tool@$VERSION --version\` · https://www.npmjs.com/package/th-tool/v/$VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # npm install from the registry itself on the five systems (the test job above used the packages of this run)
+  installed:
+    needs: [check, publish]
+    uses: ./.github/workflows/install.yml
+    with:
+      version: ${{ needs.check.outputs.version }}

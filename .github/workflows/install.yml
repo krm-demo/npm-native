@@ -1,0 +1,86 @@
+# `npm install th-tool` from npm itself, as users do, on the five systems of the native packages.
+# - called by publish.yml after each publish (the registry may need a few minutes: the install retries);
+# - by hand: Actions → install → Run workflow, with a version;
+# - a pull request that changes this file checks the latest version on npm (none yet: it says so and passes).
+name: install
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "a version of th-tool on npm, like 21.52.1"
+        type: string
+        required: true
+  pull_request:
+    paths: [.github/workflows/install.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: install ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    env:
+      VERSION: ${{ inputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: The version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ -z "$VERSION" ]; then   # a pull request: the latest one, if there is one beyond the placeholder 0.0.0
+            VERSION=$(npm view th-tool version 2>/dev/null || true)
+            if [ -z "$VERSION" ] || [ "$VERSION" = 0.0.0 ]; then
+              echo "- th-tool has no release on npm yet: nothing to install" >> "$GITHUB_STEP_SUMMARY"; exit 0
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: npm install th-tool (retried while the registry catches up)
+        if: steps.version.outputs.version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir project && cd project
+          echo '{ "private": true }' > package.json
+          for attempt in $(seq 1 10); do
+            npm install --no-audit --no-fund --prefer-online "th-tool@$VERSION" && break
+            [ "$attempt" = 10 ] && { echo "th-tool $VERSION did not install" >&2; exit 1; }
+            echo "attempt $attempt failed, again in 30 s"; sleep 30
+          done
+          npm ls --all
+      - name: th-tool runs, with the native binary of this system
+        if: steps.version.outputs.version
+        working-directory: project
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          first=$(npx --no-install th-tool --version | sed -n 1p)
+          echo "$first"
+          [[ "$first" == "th-tool $VERSION (native binary"* ]]
+          [ "$(npx --no-install th-tool eval '2 * 21' | tr -d '\r')" = 42 ]
+          node --input-type=module -e '
+            import { evaluate, evaluateSync, findBinary, version } from "th-tool";
+            console.log("findBinary:", findBinary());
+            if (!findBinary().includes("@krm-demo")) throw new Error("not the native package");
+            if ((await evaluate("x.n * 2", { vars: { x: { n: 21 } } })).text !== "42") throw new Error("evaluate");
+            if (evaluateSync("1 + 2 * 3").text !== "7") throw new Error("evaluateSync");
+            if (version !== process.env.VERSION) throw new Error(version);'
+          node -e 'if (require("th-tool").evaluateSync("1 + 1").text !== "2") process.exit(1)'
+          echo "- th-tool $VERSION from npm on $RUNNER_OS $RUNNER_ARCH: ok" >> "$GITHUB_STEP_SUMMARY"
