@@ -140,7 +140,9 @@ export function main(version, coreUtils, archives, out) {
     fs.cpSync(path.join(source, file), path.join(dir, file), { recursive: true });
   }
   fs.copyFileSync(path.join(coreUtils, "LICENSE"), path.join(dir, "LICENSE"));
-  const main = { ...manifest, version, optionalDependencies: optional };
+  // repository: this one, as in the platform packages. npm's trusted publishing requires repository.url to be the
+  // repository that publishes; th-tool-node/ names core-utils, where its source lives (homepage still points there)
+  const main = { ...manifest, version, repository: REPOSITORY, optionalDependencies: optional };
   write(path.join(dir, "package.json"), json(main));
   tarballs.push(pack(dir, out));
 
