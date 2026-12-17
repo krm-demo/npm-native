@@ -200,7 +200,8 @@ jobs:
           name: packages
           path: dist
       # the five platform packages first, the main one last: it needs them. A package on npm already is skipped,
-      # so a run that failed halfway can run again
+      # so a run that failed halfway can run again. The files start with ./ : npm reads dist/x.tgz as the GitHub
+      # repository x.tgz of the user dist
       - name: npm publish
         run: |
           set -euo pipefail
@@ -210,8 +211,8 @@ jobs:
             echo "trusted publishing needs npm 11.5.1 or newer, not $v" >&2; exit 1
           fi
           for target in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 main; do
-            if [ "$target" = main ]; then name=th-tool; file="dist/th-tool-$VERSION.tgz"
-            else name="@krm-demo/th-tool-$target"; file="dist/krm-demo-th-tool-$target-$VERSION.tgz"; fi
+            if [ "$target" = main ]; then name=th-tool; file="./dist/th-tool-$VERSION.tgz"
+            else name="@krm-demo/th-tool-$target"; file="./dist/krm-demo-th-tool-$target-$VERSION.tgz"; fi
             if [ -n "$(npm view "$name@$VERSION" version 2>/dev/null || true)" ]; then
               echo "$name@$VERSION is on npm already"; continue
             fi
