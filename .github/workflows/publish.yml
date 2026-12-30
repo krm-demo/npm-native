@@ -246,6 +246,8 @@ jobs:
   # npm install from the registry itself on the five systems (the test job above used the packages of this run)
   installed:
     needs: [check, publish]
+    # explicit: a skipped retest further up would skip this job too (core-utils#282)
+    if: ${{ always() && needs.publish.result == 'success' }}
     uses: ./.github/workflows/install.yml
     with:
       version: ${{ needs.check.outputs.version }}
